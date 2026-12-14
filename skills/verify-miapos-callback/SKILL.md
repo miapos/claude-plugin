@@ -19,6 +19,8 @@ Any 2xx answer ends delivery. A non-2xx answer, a network error or no answer wit
 ## The algorithm (exact)
 
 1. Take the `result` object as received. Fields that are null are omitted by miaPOS, so do not add any.
+   - Accept only the fields miaPOS signs: `amount`, `currency`, `orderId`, `paymentDate`, `paymentId`, `paymentType`, `status`, `swiftMessageId`, `swiftPayerBank`, `terminalId`. Every callback carries `amount`, `currency`, `orderId`, `paymentId`, `status` and `terminalId`.
+   - Reject a `result` with any other field, without one of those six, or with a value containing `;`. The code below does this. If miaPOS adds a field, it announces it first.
 2. Sort its keys by plain code-point order (A→Z, case-sensitive).
 3. Turn each value into a string. **`amount` is always formatted with exactly two decimals** (`1775` → `1775.00`, `12.5` → `12.50`). Everything else is used as-is.
 4. Join the values with `;`. Values only, no keys.
@@ -60,16 +62,24 @@ With the sandbox public key (`https://ecomm-test.miapos.md`) the result must be 
 ```ts
 import { verify } from "node:crypto";
 
-export function signString(result: Record<string, unknown>): string {
-  return Object.keys(result).sort()
-    .filter((k) => result[k] !== null && result[k] !== undefined)
-    .map((k) => (k === "amount" ? Number(result[k]).toFixed(2) : String(result[k])))
-    .join(";");
+// The fields miaPOS signs, and the ones every callback carries.
+const SIGNED = new Set(["amount", "currency", "orderId", "paymentDate", "paymentId", "paymentType",
+  "status", "swiftMessageId", "swiftPayerBank", "terminalId"]);
+const REQUIRED = ["amount", "currency", "orderId", "paymentId", "status", "terminalId"];
+
+/** The string to verify, or null for a result that must be rejected. */
+export function signString(result: Record<string, unknown>): string | null {
+  const keys = Object.keys(result).filter((k) => result[k] !== null && result[k] !== undefined).sort();
+  if (keys.some((k) => !SIGNED.has(k)) || REQUIRED.some((k) => !keys.includes(k) || result[k] === "")) return null;
+  const values = keys.map((k) => (k === "amount" ? Number(result[k]).toFixed(2) : String(result[k])));
+  return values.some((v) => v.includes(";")) ? null : values.join(";");
 }
 
 export function isValidSignature(result: Record<string, unknown>, signatureB64: string, publicKeyB64: string): boolean {
+  const data = signString(result);
+  if (data === null) return false;
   const pem = `-----BEGIN PUBLIC KEY-----\n${publicKeyB64.match(/.{1,64}/g)!.join("\n")}\n-----END PUBLIC KEY-----\n`;
-  return verify("RSA-SHA256", Buffer.from(signString(result), "utf8"), pem, Buffer.from(signatureB64, "base64"));
+  return verify("RSA-SHA256", Buffer.from(data, "utf8"), pem, Buffer.from(signatureB64, "base64"));
 }
 ```
 
@@ -77,21 +87,37 @@ export function isValidSignature(result: Record<string, unknown>, signatureB64: 
 
 ```python
 import base64, json
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding
 from cryptography.exceptions import InvalidSignature
 
-def sign_string(result: dict) -> str:
-    return ";".join(f"{Decimal(str(result[k])):.2f}" if k == "amount" else str(result[k])
-                    for k in sorted(result) if result[k] is not None)
+# The fields miaPOS signs, and the ones every callback carries.
+SIGNED = {"amount", "currency", "orderId", "paymentDate", "paymentId", "paymentType",
+          "status", "swiftMessageId", "swiftPayerBank", "terminalId"}
+REQUIRED = ("amount", "currency", "orderId", "paymentId", "status", "terminalId")
+
+def sign_string(result: dict):
+    """The string to verify, or None for a result that must be rejected."""
+    keys = sorted(k for k in result if result[k] is not None)
+    if any(k not in SIGNED for k in keys) or any(k not in keys or result[k] == "" for k in REQUIRED):
+        return None
+    try:
+        amount = f"{Decimal(str(result['amount'])):.2f}"
+    except InvalidOperation:
+        return None
+    values = [amount if k == "amount" else str(result[k]) for k in keys]
+    return None if any(";" in v for v in values) else ";".join(values)
 
 def is_valid_signature(result: dict, signature_b64: str, public_key_b64: str) -> bool:
+    data = sign_string(result)
+    if data is None:
+        return False
     key = serialization.load_der_public_key(base64.b64decode(public_key_b64))
     try:
-        key.verify(base64.b64decode(signature_b64), sign_string(result).encode(), padding.PKCS1v15(), hashes.SHA256())
+        key.verify(base64.b64decode(signature_b64), data.encode(), padding.PKCS1v15(), hashes.SHA256())
         return True
-    except InvalidSignature:
+    except (InvalidSignature, ValueError, TypeError):  # a bad signature or a malformed one
         return False
 
 # parse callbacks with json.loads(body, parse_float=Decimal) to keep amounts exact
@@ -110,7 +136,7 @@ The SDK fetches the public key itself on every call. In high-traffic handlers, c
 
 1. Parse the JSON. Reject it if `result` or `signature` is missing (400).
 2. Verify the signature. If it is invalid, return 400 and log it **without** the full body.
-3. Load the order by `result.paymentId`, not by `orderId`. Check that `amount` and `currency` match the order.
-4. Apply the status **idempotently**: the same `paymentId` + `status` twice must not double-fulfil, and a repeat is answered **200** like the first one. Never downgrade a final status.
+3. Load the order by `result.paymentId`, not by `orderId`. Check that `amount` and `currency` match the order and that `terminalId` is your terminal. Read these values only from the verified `result`.
+4. Apply the status **idempotently**: the same `paymentId` + `status` twice must not double-fulfil, and a repeat is answered **200** like the first one. Never move an order away from `SUCCESS`: callbacks can arrive out of order. A `SUCCESS` after `EXPIRED` or `FAILED` is a late QR payment, not a mistake: confirm it as in step 6, then fulfil the order if it is still open, otherwise refund the payment in the merchant cabinet.
 5. Answer **200 quickly**. Do slow work (emails, fulfilment) afterwards or in a queue. An error or timeout makes miaPOS send the callback again later.
-6. Optional defence in depth: confirm with `GET /ecomm/api/v1/payment/{paymentId}` before fulfilment.
+6. Confirm with `GET /ecomm/api/v1/payment/{paymentId}` before fulfilment: `status` is `SUCCESS` and `amount`, `currency` and `terminalId` match the order. Required when a callback changes a status you have already processed, such as a late `SUCCESS` after `EXPIRED` or `FAILED`; recommended for every `SUCCESS`.

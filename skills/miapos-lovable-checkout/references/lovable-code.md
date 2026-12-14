@@ -161,7 +161,7 @@ grant execute on function public.miapos_apply_status(uuid, text, numeric, text, 
 
 - `amount_mismatch`: the buyer paid an amount that is not the payment's or the order's current total. The order goes to `review`.
 - `paid_twice`: a second payment of an already paid order succeeded. The buyer has paid twice, and the refund goes through the Merchant Portal.
-- `late_success`: miaPOS reported success after a failure or expiry was stored. The order goes to `review`.
+- `late_success`: miaPOS reported success after a failure or expiry was stored: a late payment of a QR code, confirmed by the buyer's bank after the QR had expired or failed. The order goes to `review`. Fulfil it if it is still wanted and not paid by another payment; otherwise refund this payment through the Merchant Portal.
 
 The trigger checks the database role of the caller. Server code that creates orders or recomputes a total must use the service-role client (`admin`): a server function that uses the signed-in user's client runs as `authenticated` and is refused like the browser. A `security definer` function of the app that updates `orders` runs as its owner and is not checked, so keep payment fields out of such functions.
 
@@ -268,12 +268,17 @@ export function listPayments(q: { page?: number; size?: number; paymentStatus?: 
 
 // ---- callback signature: values of `result` sorted by key, joined with ";", amount with 2 decimals,
 // ---- RSA PKCS#1 v1.5 + SHA-256 (references/shared/verify-miapos-callback.md)
-export function signString(result: Record<string, unknown>): string {
-  return Object.keys(result)
-    .filter((k) => result[k] !== null && result[k] !== undefined)
-    .sort()
-    .map((k) => (k === "amount" ? Number(result[k]).toFixed(2) : String(result[k])))
-    .join(";");
+const SIGNED = new Set(["amount", "currency", "orderId", "paymentDate", "paymentId", "paymentType",
+  "status", "swiftMessageId", "swiftPayerBank", "terminalId"]);
+const REQUIRED = ["amount", "currency", "orderId", "paymentId", "status", "terminalId"];
+
+/** The string to verify, or null for a result that must be rejected: a field miaPOS does not sign,
+ *  a missing required field or a value with ";". */
+export function signString(result: Record<string, unknown>): string | null {
+  const keys = Object.keys(result).filter((k) => result[k] !== null && result[k] !== undefined).sort();
+  if (keys.some((k) => !SIGNED.has(k)) || REQUIRED.some((k) => !keys.includes(k) || result[k] === "")) return null;
+  const values = keys.map((k) => (k === "amount" ? Number(result[k]).toFixed(2) : String(result[k])));
+  return values.some((v) => v.includes(";")) ? null : values.join(";");
 }
 
 const KEY_REFRESH_MS = 5 * 60_000;
@@ -302,8 +307,9 @@ function fromBase64(b64: string) {
 /** Throws when the key cannot be fetched (miaPOS unreachable): answer 5xx then, so miaPOS retries. */
 export async function isValidCallbackSignature(result: Record<string, unknown>, signatureB64: string): Promise<boolean> {
   const signature = fromBase64(signatureB64);
-  if (!signature) return false;
-  const data = new TextEncoder().encode(signString(result));
+  const text = signString(result);
+  if (!signature || text === null) return false;
+  const data = new TextEncoder().encode(text);
   if (await crypto.subtle.verify("RSASSA-PKCS1-v1_5", await publicKey(), signature, data)) return true;
   // The key may have rotated: fetch it again, at most once every 5 minutes, because anyone can post a bad signature.
   const baseUrl = miaposBaseUrl();

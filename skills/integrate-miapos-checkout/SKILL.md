@@ -62,7 +62,10 @@ Read `references/api.md` for exact fields and errors and `references/examples.md
 2. **Create the payment.** `POST /ecomm/api/v1/pay`, Bearer token, with:
    - required: `terminalId, orderId, amount, currency: "MDL", payDescription`;
    - also send: `paymentType: "qr"`, `language` (`ro`/`ru`/`en`), `callbackUrl`, `successUrl`, `failUrl`, `directRedirect: true`.
-   - **Store `paymentId` on the order before you redirect.** `orderId` is *not* unique on the miaPOS side: a retry with the same `orderId` creates a new payment. Match everything by `paymentId`.
+   - **Store `paymentId` on the order before you redirect**, and match everything by it. miaPOS does not check `orderId` for uniqueness: a new request with the same `orderId` creates a new payment. Starting with the December 2026 release, the very same request sent again while its payment can still be paid returns that payment instead (`references/api.md` § Repeated requests).
+   - **Send an `Idempotency-Key` header** with every request that creates a payment: a new key for every attempt (for example the order number with the attempt number), stored with the attempt before you send it. If the request times out, send the same request again with the same key: you get the payment the first one created, if it created one. Installations older than the December 2026 release ignore the header.
+   - Do not use `;` in `orderId`. Starting with the December 2026 release, such a request is refused with HTTP 400.
+   - `callbackUrl` must be a public HTTPS address on the internet. miaPOS cannot reach `localhost` or a private network, and starting with the December 2026 release a bank can refuse to send callbacks to such addresses at all.
    - **Do not create a second payment for the same order** while one is still `CREATED` or `PENDING` for the same amount: reuse it. If it is older than about 4 minutes, check its status first and reuse it only if it is still `CREATED` or `PENDING`: the QR may have expired.
    - Put your own order reference into `successUrl` / `failUrl` (e.g. `?order=123`). miaPOS redirects to them **as-is** and appends nothing.
    - Do not send `clientPhone`: it is deprecated.
@@ -71,6 +74,7 @@ Read `references/api.md` for exact fields and errors and `references/examples.md
    - Verify the signature before trusting it (skill **verify-miapos-callback**).
    - Answer 200 fast and process idempotently: the same callback can arrive more than once, and a retry can arrive hours after your status poll already settled the order.
    - Reject a callback with a bad signature (400), but never answer non-2xx for a callback you have already applied. Otherwise miaPOS keeps resending it for two days.
+   - **A `SUCCESS` can follow `EXPIRED` or `FAILED`** for a QR payment: a late payment, confirmed by the buyer's bank after the payment had expired or failed. Do not drop it as "already final". Confirm it with `GET /ecomm/api/v1/payment/{paymentId}`, then fulfil the order if it is still open; if it was cancelled or paid by another payment, refund this one in the merchant cabinet.
 5. **Return URLs.** When the buyer lands on `successUrl` or `failUrl`, **always call `GET /ecomm/api/v1/payment/{paymentId}`**. Never mark an order paid just because the browser reached `successUrl`.
    - Mark it paid only when `status` is `SUCCESS`, `currency` is `MDL` and the amount matches the order. Compare amounts as numbers, in bani (`Math.round(amount * 100)`): a payment created with `170.00` returns `170`.
 6. **Reconcile.** Retries do not make the callback a source of truth. Your endpoint can be down for longer than the retry window, misconfigured or behind a firewall. After the last attempt nothing more arrives, and the order stays unpaid although the buyer has paid. So run a job every 1–2 min for orders whose payment is `CREATED` or `PENDING`, and poll the status until it is final. The QR lives about 5 min by default (a per-terminal setting), after that `EXPIRED`.
@@ -82,9 +86,11 @@ Read `references/api.md` for exact fields and errors and `references/examples.md
 | `CREATED` | payment registered, buyer has not paid yet | no | wait |
 | `PENDING` | buyer confirmed, bank is processing | no | wait, keep the order reserved |
 | `SUCCESS` | money transferred | **yes** | mark paid, fulfil |
-| `FAILED` | payment failed | yes | mark failed, allow retry |
-| `DECLINED` | declined by payer or bank | yes | mark failed, allow retry |
-| `EXPIRED` | QR timed out without payment | yes | mark expired, allow retry |
+| `FAILED` | payment failed | yes\* | mark failed, allow retry |
+| `DECLINED` | request to pay (`rtp`) only: the payer declined it. Installations that do not set it yet report this as `FAILED` | yes | handle like `FAILED` |
+| `EXPIRED` | QR timed out without payment | yes\* | mark expired, allow retry |
+
+\* A QR payment can still move from `FAILED` or `EXPIRED` to `SUCCESS` (a late payment, Step 3). `SUCCESS` itself is final: callbacks can arrive out of order, so never move an order away from `SUCCESS` because of a later `EXPIRED`, `FAILED` or `DECLINED`.
 
 On `SUCCESS` the status also carries `swiftMessageId` and `swiftPayerBank`. Store them for reconciliation.
 
@@ -97,7 +103,7 @@ For a seller who sells in a messenger, on social media or by phone, and for an A
 1. **Create the payment** as in Step 3 with a new `orderId` (for example `chat-20261118-001`), the amount, and a `payDescription` the buyer will recognise.
    - Leave out `callbackUrl`. With nothing public to receive it, you poll instead.
    - `successUrl` / `failUrl`: the seller's public page if there is one (a social profile, for example). If you leave them out, the buyer sees the miaPOS result page, and after 10 s it sends them to the terminal's default address set at onboarding. On the shared test merchant that is `https://finergy.md`.
-2. **Save `paymentId` at once**, in a file or the agent's notes, so that a rerun polls the same payment instead of creating a second one. Use a new `orderId` for every sale. If the create call timed out, look for the `orderId` in today's `GET /ecomm/api/v1/payments` before creating another payment: miaPOS may have created it anyway.
+2. **Save `paymentId` at once**, in a file or the agent's notes, so that a rerun polls the same payment instead of creating a second one. Use a new `orderId` for every sale, and save the attempt's `Idempotency-Key` before the call. If the create call timed out, send the same request again with the same key: starting with the December 2026 release you get the payment the first call created. On an older installation, look for the `orderId` in today's `GET /ecomm/api/v1/payments` before creating another payment: miaPOS may have created it anyway.
 3. **Send the buyer `checkoutPage`.** On a phone it opens their banking app (`directRedirect: true`). On a computer it shows a QR to scan with the banking app.
 4. **Poll** `GET /ecomm/api/v1/payment/{paymentId}` every 5 s until the status is final. Stop after about 6 minutes: the QR lives about 5 minutes, then `EXPIRED`. Renew the token on the way, it lasts 300 s.
 5. **Tell the seller "paid" only on `SUCCESS`**, with `MDL` and the amount matching numerically. Anything else is not paid. A payment still `PENDING` at the deadline: check it again later, do not create a new one.
@@ -128,7 +134,8 @@ Test at least these cases:
 - one abandoned payment that reaches `EXPIRED` after the TTL;
 - the success page reached with an unpaid payment, which must **not** mark the order paid;
 - a replayed callback, which must be processed once and still answered 200;
-- a callback with a tampered amount, which must be rejected.
+- a callback with a tampered amount, which must be rejected;
+- a `SUCCESS` callback for a payment the shop has already marked `EXPIRED`, which must fulfil the order if it is still open or flag the payment for a refund. The sandbox cannot produce a late payment, so test this in the handler's own tests.
 
 ## Step 5 — before going live
 
