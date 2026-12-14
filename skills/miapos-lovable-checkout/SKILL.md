@@ -44,7 +44,7 @@ Ask for four project secrets with the **Add secret** form. Never ask the user to
 
 Create the tables with the SQL in `references/lovable-code.md` § Database. The rules behind it:
 
-- **`miapos_payments` is keyed by `payment_id`**, the `paymentId` miaPOS returns. Everything is matched by it: the callback, the status check, the admin page. `orderId` is **not** unique on the miaPOS side, and every `/pay` call creates a new payment.
+- **`miapos_payments` is keyed by `payment_id`**, the `paymentId` miaPOS returns. Everything is matched by it: the callback, the status check, the admin page. miaPOS does **not** check `orderId` for uniqueness: a new `/pay` request with the same `orderId` creates a new payment. From the December 2026 release, the very same request sent again while its payment can still be paid returns that payment, but the app does not rely on it.
 - One order can have several payments: an expired QR and a new one, for example. Reuse the payment that is still payable (`CREATED` or `PENDING`) for the order's current total instead of creating a second one, so the same order is not paid twice. Check one older than 4 minutes with miaPOS first: its QR may have expired.
 - Status changes go through the database function `miapos_apply_status`. It is idempotent, never changes a final status, never moves a payment back, and marks the order paid only when the amount matches both the payment and the order's current total. What a person must look at (a wrong amount, a double payment, a success after a failure) gets a `review_reason`.
 - Row level security is on for `miapos_payments`, with no policies: only server code with the service role reads or writes it. Buyers see their order's status through a server function, never the table.
@@ -104,7 +104,7 @@ The order page (`successUrl` and `failUrl` point here) calls a server function `
 
 While the app runs on the sandbox, `testMode` is true: show "Test payment, no real money" on the order page and on the admin page, and do not fulfil those orders. Anyone can pay a sandbox order, because the sandbox completes every started test payment by itself.
 
-Map the statuses as in **Statuses** of `references/shared/integrate-miapos-checkout.md`. On `FAILED`, `DECLINED` and `EXPIRED`, offer "Try again", which calls `createMiaposPayment` again.
+Map the statuses as in **Statuses** of `references/shared/integrate-miapos-checkout.md`. On `FAILED`, `DECLINED` and `EXPIRED`, offer "Try again", which calls `createMiaposPayment` again. A QR payment can still turn `SUCCESS` after `EXPIRED` or `FAILED` (a late payment): `miapos_apply_status` then sends the order to `review` with `late_success`, so a person fulfils it or refunds the payment.
 
 ## Step 8 — payments admin page
 

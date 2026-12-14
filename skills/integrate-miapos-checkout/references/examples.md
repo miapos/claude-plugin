@@ -18,7 +18,10 @@ const BASE = process.env.MIAPOS_BASE_URL!;
 let cached: { token: string; exp: number } | null = null;
 
 async function api(path: string, init: RequestInit = {}, auth = true): Promise<any> {
-  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    ...(init.headers as Record<string, string> | undefined),
+  };
   if (auth) headers.Authorization = `Bearer ${await token()}`;
   const res = await fetch(BASE + path, { ...init, headers, signal: AbortSignal.timeout(30_000) });
   const body = await res.text();
@@ -36,9 +39,14 @@ async function token(): Promise<string> {
   return cached.token;
 }
 
-export async function createPayment(order: { id: string; amountMdl: number; description: string }, siteUrl: string) {
+// attemptKey: a key for this attempt to pay the order, e.g. `${order.id}-${attemptNo}`. Store it with the
+// order before the call and send it again when you repeat the same request after a timeout; a new attempt
+// (after EXPIRED or FAILED, or with a new total) gets a new key. Installations before the December 2026
+// release ignore it.
+export async function createPayment(order: { id: string; amountMdl: number; description: string }, siteUrl: string, attemptKey: string) {
   const p = await api("/ecomm/api/v1/pay", {
     method: "POST",
+    headers: attemptKey ? { "Idempotency-Key": attemptKey } : {},
     body: JSON.stringify({
       terminalId: process.env.MIAPOS_TERMINAL_ID,
       orderId: order.id,
@@ -69,6 +77,7 @@ The return route loads the order, calls `getPayment(order.paymentId)` and acts o
 
 ```python
 import os, time, requests
+from urllib.parse import quote
 
 BASE = os.environ["MIAPOS_BASE_URL"]
 _tok = {"value": None, "exp": 0.0}
@@ -83,21 +92,22 @@ def _token() -> str:
     _tok.update(value=t["accessToken"], exp=time.time() + t["accessTokenExpiresIn"] - 30)
     return _tok["value"]
 
-def _api(method: str, path: str, **kw):
+def _api(method: str, path: str, headers=None, **kw):
     r = requests.request(method, BASE + path, timeout=30,
-                         headers={"Authorization": f"Bearer {_token()}"}, **kw)
+                         headers={"Authorization": f"Bearer {_token()}", **(headers or {})}, **kw)
     if not r.ok:
         raise RuntimeError(f"miaPOS {r.status_code}: {r.text}")
     return r.json()
 
-def create_payment(order_id: str, amount_mdl: float, description: str, site_url: str) -> dict:
-    return _api("POST", "/ecomm/api/v1/pay", json={
+# attempt_key: a key for this attempt to pay the order (see the Node.js example), stored before the call.
+def create_payment(order_id: str, amount_mdl: float, description: str, site_url: str, attempt_key: str) -> dict:
+    return _api("POST", "/ecomm/api/v1/pay", headers={"Idempotency-Key": attempt_key}, json={
         "terminalId": os.environ["MIAPOS_TERMINAL_ID"], "orderId": order_id,
         "amount": round(amount_mdl, 2), "currency": "MDL", "payDescription": description,
         "paymentType": "qr", "language": "ro", "directRedirect": True,
         "callbackUrl": f"{site_url}/miapos/callback",
-        "successUrl": f"{site_url}/checkout/return?order={order_id}",
-        "failUrl": f"{site_url}/checkout/return?order={order_id}",
+        "successUrl": f"{site_url}/checkout/return?order={quote(order_id, safe='')}",
+        "failUrl": f"{site_url}/checkout/return?order={quote(order_id, safe='')}",
     })  # -> {"orderId", "paymentId", "checkoutPage"}; store paymentId first
 
 def get_payment(payment_id: str) -> dict:
@@ -108,12 +118,15 @@ FINAL = {"SUCCESS", "FAILED", "DECLINED", "EXPIRED"}
 
 ## One payment without a website (Node.js 18+, no dependencies)
 
-For a seller with no shop and no server, or an AI agent taking one payment: create the payment, hand the buyer the link, poll until the status is final. No callback. The `paymentId` is saved next to the script, so a rerun keeps polling the same payment instead of charging the buyer twice.
+For a seller with no shop and no server, or an AI agent taking one payment: create the payment, hand the buyer the link, poll until the status is final. No callback. The payment is saved in a file next to the script, so a rerun, from any folder, keeps polling the same payment instead of charging the buyer twice.
 
 ```js
 // pay-once.mjs   node pay-once.mjs <orderId> <amountMdl> "<what the buyer pays for>"
 // Use a new orderId for every sale. A rerun with the same orderId keeps checking the same payment.
+import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 for (const v of ["MIAPOS_BASE_URL", "MIAPOS_MERCHANT_ID", "MIAPOS_SECRET_KEY", "MIAPOS_TERMINAL_ID"])
   if (!process.env[v]) throw new Error(`set ${v}`);
@@ -122,7 +135,8 @@ const FINAL = new Set(["SUCCESS", "FAILED", "DECLINED", "EXPIRED"]);
 const [orderId, amountArg, description] = process.argv.slice(2);
 const amount = Number(Number(amountArg).toFixed(2));
 if (!orderId || !(amount > 0) || !description) throw new Error("usage: <orderId> <amountMdl> <description>");
-const saved = `.miapos-${encodeURIComponent(orderId)}.json`;  // this order's payment, so a rerun never creates a second one
+// this order's payment, next to the script, so a rerun never creates a second one
+const saved = join(dirname(fileURLToPath(import.meta.url)), `.miapos-${encodeURIComponent(orderId)}.json`);
 
 let cached = null;
 async function token() {
@@ -133,9 +147,10 @@ async function token() {
   return cached.value;
 }
 
-async function request(path, body, auth = true) {
+async function request(path, body, auth = true, idempotencyKey = undefined) {
   const headers = { "Content-Type": "application/json" };
   if (auth) headers.Authorization = `Bearer ${await token()}`;
+  if (idempotencyKey) headers["Idempotency-Key"] = idempotencyKey;
   const res = await fetch(BASE + path, { method: body ? "POST" : "GET", headers,
     body: body && JSON.stringify(body), signal: AbortSignal.timeout(30_000) });
   const text = await res.text();
@@ -150,15 +165,29 @@ const getPayment = (id) => request(`/ecomm/api/v1/payment/${encodeURIComponent(i
 let payment = existsSync(saved) ? JSON.parse(readFileSync(saved, "utf8")) : null;
 if (payment && payment.amount !== amount)
   throw new Error(`order ${orderId} already has a payment of ${payment.amount} MDL: use a new orderId`);
-let s = payment && (await getPayment(payment.paymentId));
-if (s && s.status !== "SUCCESS" && FINAL.has(s.status)) payment = s = null;
-if (!payment) {
+let s = payment?.paymentId && (await getPayment(payment.paymentId));
+if (s && s.status !== "SUCCESS" && FINAL.has(s.status)) {
+  console.log(`Payment ${payment.paymentId} ended ${s.status}: creating a new one`);
+  payment = s = null;
+}
+if (!payment?.paymentId) {
+  // The attempt's Idempotency-Key is saved before the call. If the call times out, a rerun sends the same
+  // request with the same key and gets the payment the first call created (December 2026 release on).
+  payment ??= { orderId, amount, description, key: randomUUID() };
+  writeFileSync(saved, JSON.stringify(payment));
   const p = await request("/ecomm/api/v1/pay", {
     terminalId: process.env.MIAPOS_TERMINAL_ID, orderId, amount, currency: "MDL",
-    payDescription: description, paymentType: "qr", language: "ro", directRedirect: true,
+    payDescription: payment.description ?? description,  // a repeat sends exactly the saved request
+    paymentType: "qr", language: "ro", directRedirect: true,
     // no callbackUrl: nothing public to receive it, so the loop below polls
+  }, true, payment.key).catch((e) => {
+    if (e.name === "TimeoutError") {
+      console.error("miaPOS did not answer in 30 s: run the same command again, it repeats the request with the same key");
+      process.exit(1);
+    }
+    throw e;
   });
-  payment = { orderId, amount, paymentId: p.paymentId, checkoutPage: p.checkoutPage };
+  payment = { ...payment, paymentId: p.paymentId, checkoutPage: p.checkoutPage };
   writeFileSync(saved, JSON.stringify(payment));
 }
 if (!s || !FINAL.has(s.status)) console.log(`Send the buyer this link: ${payment.checkoutPage}`);
@@ -173,7 +202,7 @@ while (!(s && FINAL.has(s.status)) && Date.now() < deadline) {
 const amountOk = s?.currency === "MDL" && Math.round(s.amount * 100) === Math.round(amount * 100);  // 170, not 170.00
 if (s?.status === "SUCCESS" && amountOk) console.log(`Paid: ${s.amount} MDL at ${s.paymentDate}`);
 else if (s?.status === "SUCCESS") console.log(`Paid ${s.amount} ${s.currency}, expected ${amount} MDL: check by hand`);
-else if (s && FINAL.has(s.status)) console.log(`Not paid: ${s.status}`);
+else if (s && FINAL.has(s.status)) console.log(`Not paid: ${s.status}. A late payment can still arrive: check the merchant cabinet before asking the buyer to pay again`);
 else console.log(`Still ${s?.status ?? "unknown"}: run again later to keep checking, it will not create a new payment`);
 ```
 

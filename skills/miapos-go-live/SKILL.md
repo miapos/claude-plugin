@@ -21,14 +21,18 @@ Review the user's integration against this list. Read their code; do not assume.
 - `amount` is sent with two decimals, from the server-side order total. It must never come from the browser.
 - `payDescription` is meaningful to the payer, e.g. "Order #123, shop.md".
 - `directRedirect: true` is set for QR payments, or "Direct redirect" is enabled in the module.
-- `callbackUrl`, `successUrl` and `failUrl` are sent explicitly, over HTTPS, and include the shop's own order reference.
+- `callbackUrl`, `successUrl` and `failUrl` are sent explicitly, over HTTPS, and include the shop's own order reference. `callbackUrl` is a public internet address, not `localhost` or a private network.
+- `orderId` has no `;`.
+- Every request that creates a payment sends an `Idempotency-Key`, a new one per attempt, stored before the call. A timed-out request is repeated with the same key, not sent fresh. On HTTP 409 the same request is repeated a few seconds later; HTTP 422 is not repeated.
 - Deprecated `clientPhone` is not sent.
 
 ## 3. Callback handler
 
 - 🔴 The signature is verified exactly as in skill **verify-miapos-callback**: sorted keys, `;`-joined values, `amount` with 2 decimals, RSA-SHA256. Invalid → 400.
 - 🔴 The order is looked up by `paymentId`, and `amount` + `currency` are checked against it.
-- 🔴 Processing is idempotent: a replayed callback does not fulfil twice, and a final status is never downgraded.
+- 🔴 The handler accepts only the fields miaPOS signs and rejects a value containing `;`, as in skill **verify-miapos-callback**.
+- 🔴 Processing is idempotent: a replayed callback does not fulfil twice, and an order never moves away from `SUCCESS`.
+- 🔴 A `SUCCESS` that arrives after `EXPIRED` or `FAILED` (a late QR payment) is not dropped: it is confirmed with `GET /ecomm/api/v1/payment/{paymentId}`, then the order is fulfilled if it is still open, otherwise the payment is flagged for a refund.
 - The handler answers 2xx quickly, within the 60 s timeout. On a non-2xx answer or a timeout miaPOS retries up to 9 times over about 45 h with the same body. A handler that keeps failing is noticed only after two days, by the buyer.
 - A repeated callback for an order already applied is answered 200, not 4xx or 5xx.
 - The endpoint is publicly reachable, has no auth wall or CSRF check, and accepts `application/json` POST.
@@ -36,7 +40,7 @@ Review the user's integration against this list. Read their code; do not assume.
 ## 4. Return URLs and reconciliation
 
 - 🔴 Reaching `successUrl` alone never marks an order paid. The code calls `GET /ecomm/api/v1/payment/{paymentId}`.
-- 🔴 A scheduled job polls payments still `CREATED` or `PENDING` until they reach a final status (`SUCCESS`, `FAILED`, `DECLINED`, `EXPIRED`). Without it, a lost callback leaves a paid order unpaid.
+- 🔴 A scheduled job polls payments still `CREATED` or `PENDING` until they reach a final status (`SUCCESS`, `FAILED`, `EXPIRED`, or `DECLINED` for a request to pay, handled like `FAILED`). Without it, a lost callback leaves a paid order unpaid.
 - All six statuses are mapped to shop states, and the buyer can retry after `FAILED`, `DECLINED` or `EXPIRED`.
 - `paymentDate` is treated as Chișinău local time (no offset), not UTC.
 - `swiftMessageId` and `swiftPayerBank` are stored for bookkeeping and reconciliation.
@@ -52,6 +56,8 @@ Ask for evidence of each, or run them with the miaPOS MCP `sandbox_*` tools:
 | success page opened while still unpaid | order stays unpaid |
 | same callback delivered twice | fulfilled once, both answered 200 |
 | callback with altered `amount` | rejected (400) |
+| callback with an extra field in `result` | rejected (400) |
+| `SUCCESS` callback for a payment already `EXPIRED` | order fulfilled if still open, otherwise flagged for a refund (a handler test: the sandbox cannot produce it) |
 | callback never delivered | reconciliation job marks the order paid |
 | phone checkout with `directRedirect` | bank app opens without a QR scan |
 
