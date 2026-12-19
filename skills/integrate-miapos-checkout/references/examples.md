@@ -206,7 +206,7 @@ else if (s && FINAL.has(s.status)) console.log(`Not paid: ${s.status}. A late pa
 else console.log(`Still ${s?.status ?? "unknown"}: run again later to keep checking, it will not create a new payment`);
 ```
 
-In the sandbox, set the four variables to the test values in the skill's Step 2, run the script, and play the buyer from a second terminal: `curl -d "paymentId=<paymentId>" https://ecomm-test.miapos.md/checkout`. The script prints `Paid` about 10 s later.
+In the sandbox, set the four variables to the sandbox values in the skill's Step 2, with your own sandbox key, run the script, and play the buyer from a second terminal: `curl -d "paymentId=<paymentId>" https://ecomm-test.miapos.md/checkout`. The script prints `Paid` about 10 s later.
 
 ## PHP (SDK)
 

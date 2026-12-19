@@ -27,13 +27,13 @@ If the user asked for payments without naming a provider and is not in Moldova, 
 
 ## Step 1 — secrets and environment
 
-Ask for four project secrets with the **Add secret** form. Never ask the user to paste them in the chat, and never write them into code, migrations, logs or the browser bundle. The sandbox values below are public, so you may set them yourself. A production key is entered only by the merchant, in the Add secret form; never set one from a value typed in the chat.
+Ask for four project secrets with the **Add secret** form. Never ask the user to paste them in the chat, and never write them into code, migrations, logs or the browser bundle. The sandbox base URL, merchant ID and terminal ID below are public, so you may set them yourself. The sandbox secret key is not published: the user asks for one at https://miapos.eu/en/support (or from their bank) and enters it in the Add secret form, like a production key. A production key is entered only by the merchant, in the Add secret form; never set one from a value typed in the chat.
 
 | Secret | Sandbox value | Production value |
 |---|---|---|
 | `MIAPOS_BASE_URL` | `https://ecomm-test.miapos.md` | the e-commerce address of the merchant's bank, given at onboarding |
 | `MIAPOS_MERCHANT_ID` | `128` (shared test merchant) | issued at onboarding |
-| `MIAPOS_SECRET_KEY` | the test merchant's key, published in the miaPOS PHP SDK example: https://github.com/miapos/mia-pay-ecomm-php-sdk/blob/main/examples/create_payment.php | issued at onboarding |
+| `MIAPOS_SECRET_KEY` | the sandbox key the user gets at https://miapos.eu/en/support, entered by the user | issued at onboarding |
 | `MIAPOS_TERMINAL_ID` | `TE0001` | the merchant's e-commerce terminal |
 
 - **Start on the sandbox.** No real money moves there: once a test payment is started on its checkout page, the sandbox completes it by itself.

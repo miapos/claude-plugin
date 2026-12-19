@@ -39,17 +39,17 @@ With a ready module the work is configuration: merchant ID, secret key, terminal
 | | Sandbox | Production |
 |---|---|---|
 | Base URL | `https://ecomm-test.miapos.md` | given by the merchant's bank / miaPOS at onboarding (one per bank) |
-| Merchant ID | `128` (shared public test merchant) | issued at onboarding |
+| Merchant ID | `128` (shared test merchant) | issued at onboarding |
 | Terminal ID | `TE0001` | the merchant's e-commerce terminal |
-| Secret key | the test merchant's key, published in the PHP SDK example: https://github.com/miapos/mia-pay-ecomm-php-sdk/blob/main/examples/create_payment.php | issued at onboarding |
+| Secret key | not published. For calls from your own code, ask for sandbox credentials at https://miapos.eu/en/support or from your bank | issued at onboarding |
 | Money | none. Once the buyer step starts a test payment (Step 4), the sandbox completes it by itself | real |
 
-With the miaPOS MCP server connected, its `sandbox_*` tools need no credentials at all.
+To try the sandbox without a key, use the miaPOS MCP server (`https://mcp.miapos.eu/mcp`, no login): its `sandbox_*` tools hold the test merchant's key on the server (Step 4).
 
 Rules:
-- The **secret key lives on the server only**: env var or secret store, never the browser, the repo or logs, and never pasted or echoed in a chat. That holds for the public test key too, so the habit carries over to production.
+- The **secret key lives on the server only**: env var or secret store, never the browser, the repo or logs, and never pasted or echoed in a chat. That holds for a sandbox key too, so the habit carries over to production.
 - Never ship sandbox credentials to production, and never guess a production base URL.
-- The test merchant is shared: anyone with the public key can list its payments. Never put a buyer's name, phone, email or IDNP into `orderId`, `payDescription` or the `client*` fields there.
+- The test merchant is shared: other developers' test payments go through it too. Never put a buyer's name, phone, email or IDNP into `orderId`, `payDescription` or the `client*` fields there.
 
 ## Step 3 — implement (HTTP API path)
 
@@ -116,7 +116,7 @@ If the miaPOS MCP tools are available, use them:
 3. `sandbox_payment_status` shows the current status and the callback the sandbox sent, if a callback inbox was used.
 4. `verify_callback_signature` checks a callback body plus its signature.
 
-Without the tools, do the same by hand with the sandbox credentials from Step 2: create a payment against `https://ecomm-test.miapos.md`, then open `checkoutPage` in a browser and poll the status. To start it without a browser, send the same form POST the page sends, to the `checkoutPage` address without its query string:
+Without the tools, do the same by hand with your own sandbox credentials (Step 2): create a payment against `https://ecomm-test.miapos.md`, then open `checkoutPage` in a browser and poll the status. To start it without a browser, send the same form POST the page sends, to the `checkoutPage` address without its query string:
 
 ```bash
 curl -d "paymentId=<paymentId>" https://ecomm-test.miapos.md/checkout
